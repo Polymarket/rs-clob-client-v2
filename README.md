@@ -141,6 +141,24 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+#### HTTP proxy
+
+Set a proxy for one CLOB client without changing the process environment:
+
+```rust,ignore
+use polymarket_client_sdk_v2::clob::{Client, Config};
+
+let config = Config::builder()
+    .proxy_url("http://proxy.example:3128")
+    .build();
+let client = Client::new("https://clob-v2.polymarket.com", config)?;
+```
+
+This routes the client's REST requests, including authenticated requests, through
+that proxy. An explicit proxy replaces environment proxy settings such as
+`HTTPS_PROXY` and `NO_PROXY`. Omit `proxy_url` to keep the default environment
+proxy behavior. This setting does not affect WebSockets or other clients.
+
 #### Authenticated client
 
 Set `POLYMARKET_PRIVATE_KEY` as an environment variable with your private key.

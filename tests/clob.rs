@@ -68,6 +68,65 @@ mod unauthenticated {
     }
 
     #[tokio::test]
+    async fn proxy_should_apply_only_to_the_configured_client() -> anyhow::Result<()> {
+        let origin = MockServer::start();
+        let proxy = MockServer::start();
+        let proxied = Client::new(
+            &origin.base_url(),
+            Config::builder().proxy_url(proxy.base_url()).build(),
+        )?;
+        let direct = Client::new(&origin.base_url(), Config::default())?;
+
+        let origin_mock = origin.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/");
+            then.status(StatusCode::OK).json_body("direct");
+        });
+        let proxy_mock = proxy.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/");
+            then.status(StatusCode::OK).json_body("proxied");
+        });
+
+        assert_eq!(proxied.ok().await?, "proxied");
+        assert_eq!(direct.ok().await?, "direct");
+        proxy_mock.assert();
+        origin_mock.assert();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_should_use_http_connect() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let config = Config::builder()
+            .proxy_url(format!("http://{}", proxy.local_addr()?))
+            .build();
+        let client = Client::new("https://clob.invalid", config)?;
+
+        let observe_connect = async {
+            let (stream, _) = proxy.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).await?;
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            std::io::Result::Ok(request_line)
+        };
+        let (response, connect) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.ok(), observe_connect)
+        })
+        .await?;
+
+        assert!(response.is_err());
+        assert_eq!(connect?, "CONNECT clob.invalid:443 HTTP/1.1\r\n");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn server_time_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = Client::new(&server.base_url(), Config::default())?;
