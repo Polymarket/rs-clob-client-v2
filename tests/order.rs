@@ -5235,6 +5235,71 @@ mod poly_v2_position_orders {
     }
 
     #[tokio::test]
+    async fn v3_poly1271_signing_uses_exchange_v3_domain() -> anyhow::Result<()> {
+        // Regression test for https://github.com/Polymarket/rs-clob-client-v2/issues/132:
+        // V3 position orders from a deposit wallet (POLY_1271) must be wrapped-signed
+        // against the Exchange V3 domain (version "3"), not the V2 domain.
+        use polymarket_client_sdk_v2::auth::Credentials;
+        use polymarket_client_sdk_v2::clob::{Client, Config};
+
+        use crate::common::{API_KEY, PASSPHRASE, SECRET};
+
+        let server = MockServer::start();
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+        let deposit_wallet = address!("0x1111111111111111111111111111111111111111");
+
+        let client = Client::new(&server.base_url(), Config::default())?
+            .authentication_builder(&signer)
+            .credentials(Credentials::new(
+                API_KEY,
+                SECRET.to_owned(),
+                PASSPHRASE.to_owned(),
+            ))
+            .funder(deposit_wallet)
+            .signature_type(SignatureType::Poly1271)
+            .authenticate()
+            .await?;
+
+        let position_id = position_id();
+        let tick_size = mock_tick_size(&server, position_id);
+
+        let signable = client
+            .limit_order()
+            .position_id(position_id)
+            .price(dec!(0.4))
+            .size(dec!(100))
+            .side(Side::Buy)
+            .build()
+            .await?;
+
+        assert_eq!(signable.payload.version(), 3);
+
+        let signed = client.sign(&signer, signable).await?;
+        let wrapped = signed.signature.to_string();
+
+        // Wrapped layout: 0x ‖ inner sig (65B) ‖ app domain separator (32B) ‖
+        // contents hash (32B) ‖ order type string ‖ u16 length.
+        assert_eq!(wrapped.len(), 2 + 130 + 64 + 64 + (186 * 2) + 4);
+
+        let v3_domain = Eip712Domain {
+            name: Some(Cow::Borrowed("Polymarket CTF Exchange")),
+            version: Some(Cow::Borrowed("3")),
+            chain_id: Some(U256::from(POLYGON)),
+            verifying_contract: Some(EXCHANGE_V3_POLYGON),
+            ..Eip712Domain::default()
+        };
+        let expected_separator = format!("{:x}", v3_domain.hash_struct());
+        assert_eq!(
+            wrapped.get(2 + 130..2 + 130 + 64),
+            Some(expected_separator.as_str())
+        );
+
+        tick_size.assert_calls(1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn position_market_order_uses_position_id_for_order_book_and_tick_size()
     -> anyhow::Result<()> {
         let server = MockServer::start();
