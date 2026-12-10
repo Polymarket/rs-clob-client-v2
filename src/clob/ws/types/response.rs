@@ -355,6 +355,8 @@ pub struct TradeMessage {
     #[serde(default, alias = "match_time")]
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub matchtime: Option<i64>,
+    #[serde(default)]
+    pub match_time_micro: Option<String>,
     /// Unix timestamp of event
     #[serde(default)]
     #[serde_as(as = "Option<DisplayFromStr>")]
