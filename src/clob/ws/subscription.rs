@@ -224,10 +224,11 @@ impl SubscriptionManager {
 
         self.interest.add(MessageInterest::MARKET);
 
-        // Track if custom features are enabled (for re-subscription on reconnect)
-        if custom_features {
-            self.custom_features_enabled.store(true, Ordering::Relaxed);
-        }
+        // Track if custom features are enabled (for re-subscription on reconnect).
+        // `swap` also reports whether this call is the one that first enables them,
+        // so an already-subscribed channel can be upgraded below.
+        let custom_features_newly_enabled =
+            custom_features && !self.custom_features_enabled.swap(true, Ordering::Relaxed);
 
         // Increment refcounts and determine which assets are truly new
         let new_assets: Vec<U256> = asset_ids
@@ -244,20 +245,27 @@ impl SubscriptionManager {
             })
             .collect();
 
-        // Only send subscription request for new assets
-        if new_assets.is_empty() {
+        // Only send subscription request for new assets. When custom features are
+        // newly enabled, re-send the already-subscribed assets so the server turns
+        // the flag on for them too.
+        if new_assets.is_empty() && !custom_features_newly_enabled {
             #[cfg(feature = "tracing")]
             tracing::debug!("All requested assets already subscribed, multiplexing");
         } else {
+            let assets = if new_assets.is_empty() {
+                asset_ids.clone()
+            } else {
+                new_assets
+            };
             #[cfg(feature = "tracing")]
             tracing::debug!(
-                count = new_assets.len(),
-                ?new_assets,
-                custom_features,
-                "Subscribing to new market assets"
+                count = assets.len(),
+                ?assets,
+                custom_features_newly_enabled,
+                "Subscribing to market assets"
             );
-            let mut request = SubscriptionRequest::market(new_assets);
-            if custom_features {
+            let mut request = SubscriptionRequest::market(assets);
+            if self.custom_features_enabled.load(Ordering::Relaxed) {
                 request = request.with_custom_features(true);
             }
             self.connection.send(&request)?;
