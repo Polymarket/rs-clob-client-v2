@@ -414,6 +414,10 @@ pub struct TradeResponse {
     pub status: TradeStatusType,
     #[serde_as(as = "TimestampSeconds<String>")]
     pub match_time: DateTime<Utc>,
+    /// Match time in Unix epoch microseconds as a digit string, or `None` for
+    /// trades matched before microsecond match times were recorded.
+    #[serde(default)]
+    pub match_time_micro: Option<String>,
     #[serde_as(as = "TimestampSeconds<String>")]
     pub last_update: DateTime<Utc>,
     pub outcome: String,

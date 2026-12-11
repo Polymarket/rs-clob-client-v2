@@ -2563,6 +2563,37 @@ mod authenticated {
     }
 
     #[tokio::test]
+    async fn trades_should_read_match_time_micro() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        let without = trade_json("old", "CONFIRMED", "");
+        let mut with = trade_json("new", "MATCHED", "");
+        with["match_time_micro"] = json!("9223372036854775");
+
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/data/trades");
+            then.status(StatusCode::OK)
+                .json_body(trades_page(&[without, with]));
+        });
+
+        let response = client.trades(&TradesRequest::default(), None).await?;
+
+        let match_time: DateTime<Utc> = "2024-01-15T12:34:56Z".parse()?;
+        let last_update: DateTime<Utc> = "2024-01-15T12:35:30Z".parse()?;
+        let [old, new] = response.data.as_slice() else {
+            panic!("expected two trades, got {}", response.data.len());
+        };
+        assert_eq!(old.match_time_micro, None);
+        assert_eq!(new.match_time_micro.as_deref(), Some("9223372036854775"));
+        assert_eq!(new.match_time, match_time);
+        assert_eq!(new.last_update, last_update);
+        mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn notifications_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = create_authenticated(&server).await?;

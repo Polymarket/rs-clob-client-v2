@@ -1645,6 +1645,7 @@ mod message_parsing {
     use std::str::FromStr as _;
 
     use polymarket_client_sdk_v2::clob::types::Side;
+    use polymarket_client_sdk_v2::clob::ws::types::response::TradeMessageStatus;
     use polymarket_client_sdk_v2::clob::ws::{LastTradePrice, TickSizeChange};
     use rust_decimal_macros::dec;
 
@@ -1767,5 +1768,36 @@ mod message_parsing {
         assert_eq!(ltp.price, dec!(0.456));
         assert_eq!(ltp.side, Some(Side::Buy));
         assert_eq!(ltp.timestamp, 1_750_428_146_322);
+    }
+
+    #[test]
+    fn parses_trade_match_time_micro() {
+        let parse = |payload: serde_json::Value| match serde_json::from_value(payload).unwrap() {
+            WsMessage::Trade(trade) => trade,
+            other => panic!("Expected Trade, got {other:?}"),
+        };
+
+        let without = parse(payloads::trade());
+        assert_eq!(without.match_time_micro, None);
+
+        for (status, expected) in [
+            ("MATCHED", TradeMessageStatus::Matched),
+            ("CONFIRMED", TradeMessageStatus::Confirmed),
+        ] {
+            let mut payload = payloads::trade();
+            payload["status"] = json!(status);
+            payload["match_time_micro"] = json!("9223372036854775");
+            let trade = parse(payload);
+
+            assert_eq!(trade.status, expected);
+            assert_eq!(
+                trade.match_time_micro.as_deref(),
+                Some("9223372036854775"),
+                "{status}"
+            );
+            assert_eq!(trade.matchtime, Some(1_672_290_701), "{status}");
+            assert_eq!(trade.last_update, Some(1_672_290_701), "{status}");
+            assert_eq!(trade.timestamp, Some(1_672_290_701), "{status}");
+        }
     }
 }
