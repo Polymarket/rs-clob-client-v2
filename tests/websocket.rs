@@ -1556,6 +1556,46 @@ mod custom_features {
         assert_eq!(mr.asset_ids, vec![payloads::asset_id()]);
     }
 
+    /// Issue #118: a plain subscription followed by a custom-feature subscription
+    /// for the same asset must send a second request that enables the flag.
+    #[tokio::test]
+    async fn custom_features_enabled_after_asset_already_subscribed() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+        let asset_id = payloads::asset_id();
+
+        // First subscription: plain orderbook, no custom features.
+        let _book_stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let first = server.recv_subscription().await.unwrap();
+        assert!(first.contains("\"type\":\"market\""));
+        assert!(
+            !first.contains("custom_feature_enabled"),
+            "Plain orderbook subscription should not enable custom features, got: {first}"
+        );
+
+        // Same asset again, this time asking for custom features.
+        let mut stream = Box::pin(client.subscribe_market_resolutions(vec![asset_id]).unwrap());
+
+        let second = server.recv_subscription().await.expect(
+            "custom-feature subscription for an already-subscribed asset must re-send the request",
+        );
+        assert!(
+            second.contains("\"custom_feature_enabled\":true"),
+            "Re-sent subscription must enable custom features, got: {second}"
+        );
+        assert!(second.contains(&asset_id.to_string()));
+
+        // The upgraded stream receives the previously missing message type.
+        server.send(&market_resolved().to_string());
+        let msg = timeout(Duration::from_secs(2), stream.next()).await;
+        assert!(
+            msg.is_ok() && msg.unwrap().is_some(),
+            "Stream should receive market_resolved after the flag upgrade"
+        );
+    }
+
     #[tokio::test]
     async fn subscribe_best_bid_ask_filters_other_messages() {
         let mut server = MockWsServer::start().await;
