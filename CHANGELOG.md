@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-14
+
+### Added
+
+- *(clob)* expose the optional `match_time_micro` string on REST account trades and user WebSocket trade events. When present, it contains the exact Unix epoch microseconds ([#135](https://github.com/Polymarket/rs-clob-client-v2/pull/135)).
+
 ## [0.9.2](https://github.com/Polymarket/rs-clob-client-v2/compare/v0.9.0...v0.9.2) - 2026-12-02
 
 ### Fixed
