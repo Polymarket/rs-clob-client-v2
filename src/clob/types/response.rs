@@ -135,6 +135,10 @@ pub struct OrderBookSummaryResponse {
     #[serde(default)]
     #[serde_as(deserialize_as = "DefaultOnError")]
     pub last_trade_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 impl OrderBookSummaryResponse {

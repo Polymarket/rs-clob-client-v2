@@ -84,6 +84,12 @@ pub struct BookUpdate {
     pub asks: Vec<OrderBookLevel>,
     /// Hash for orderbook validation
     pub hash: Option<String>,
+    /// Publisher epoch UUID matching live `price_change` frames
+    #[serde(default)]
+    pub epoch: Option<String>,
+    /// Per-market level mutation sequence matching live `price_change` frames
+    #[serde(default)]
+    pub seq: Option<u64>,
 }
 
 /// Individual price level in an orderbook.
@@ -132,6 +138,12 @@ pub struct PriceChangeBatchEntry {
     /// Best ask price after this change
     #[serde(default)]
     pub best_ask: Option<Decimal>,
+    /// Publisher epoch UUID for this market stream
+    #[serde(default)]
+    pub epoch: Option<String>,
+    /// Per-market level mutation sequence
+    #[serde(default)]
+    pub seq: Option<u64>,
 }
 
 /// Tick size change event (triggered when price crosses thresholds).

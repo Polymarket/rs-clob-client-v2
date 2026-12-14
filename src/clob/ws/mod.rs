@@ -3,12 +3,14 @@
     reason = "Re-exported names intentionally match their modules for API clarity"
 )]
 
+pub mod book_sync;
 pub mod client;
 pub mod interest;
 pub mod subscription;
 pub mod types;
 
 // Re-export commonly used types
+pub use book_sync::{MarketBookSync, ResyncReason, SyncAction, TokenBook};
 pub use client::Client;
 pub use subscription::{ChannelType, SubscriptionInfo, SubscriptionTarget};
 pub use types::request::SubscriptionRequest;
