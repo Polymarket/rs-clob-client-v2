@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(clob)* expose the optional `match_time_micro` string on REST account trades and user WebSocket trade events. When present, it contains the exact Unix epoch microseconds ([#135](https://github.com/Polymarket/rs-clob-client-v2/pull/135)).
 
+### Fixed
+
+- *(clob)* return single and batch order responses without polling for settlement transaction hashes. On Nex, follow the returned trade IDs through the user feed or `Client::trades` to obtain hashes after confirmation ([#139](https://github.com/Polymarket/rs-clob-client-v2/pull/139)).
+
 ## [0.9.2](https://github.com/Polymarket/rs-clob-client-v2/compare/v0.9.0...v0.9.2) - 2026-12-02
 
 ### Fixed
