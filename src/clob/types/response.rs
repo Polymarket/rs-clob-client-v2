@@ -54,7 +54,8 @@ pub struct SpreadResponse {
 }
 
 #[non_exhaustive]
-#[derive(Clone, Debug, Deserialize, Builder, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Builder, PartialEq)]
+#[serde(transparent)]
 pub struct SpreadsResponse {
     pub spreads: Option<HashMap<U256, Decimal>>,
 }
