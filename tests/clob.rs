@@ -326,7 +326,7 @@ mod unauthenticated {
                 .path("/spreads")
                 .json_body(json!([{ "token_id": token_1().to_string() }]));
             then.status(StatusCode::OK)
-                .json_body(json!({ "spreads": { token_1().to_string(): 2 } }));
+                .json_body(json!({ token_1().to_string(): "2" }));
         });
 
         let mut spread_map = HashMap::new();
