@@ -116,8 +116,8 @@ pub fn orderbook_summary_hash(orderbook: &OrderBookSummaryResponse) -> String {
     json.push('{');
     let _ = write!(json, "\"market\":\"{}\"", orderbook.market);
 
-    let asset_id_json = serde_json::to_string(&orderbook.asset_id).unwrap_or_default();
-    let _ = write!(json, ",\"asset_id\":{asset_id_json}");
+    // The server hashes the token id as a decimal string. `U256`'s serde impl writes hex.
+    let _ = write!(json, ",\"asset_id\":\"{}\"", orderbook.asset_id);
     let _ = write!(
         json,
         ",\"timestamp\":\"{}\"",
@@ -158,8 +158,14 @@ pub fn orderbook_summary_hash(orderbook: &OrderBookSummaryResponse) -> String {
         Decimal::from(orderbook.tick_size)
     );
     let _ = write!(json, ",\"neg_risk\":{}", orderbook.neg_risk);
-    let last = orderbook.last_trade_price.unwrap_or(Decimal::ZERO);
-    let _ = write!(json, ",\"last_trade_price\":\"{last}\"");
+    // A book with no trades yet comes back with `"last_trade_price": ""`, which deserializes to
+    // `None`; the server hashed the empty string, not "0".
+    match orderbook.last_trade_price {
+        Some(last) => {
+            let _ = write!(json, ",\"last_trade_price\":\"{last}\"");
+        }
+        None => json.push_str(",\"last_trade_price\":\"\""),
+    }
     json.push('}');
 
     let mut hasher = sha1::Sha1::new();
@@ -404,6 +410,19 @@ mod tests {
         assert_eq!(hash.len(), 40);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(hash, orderbook_summary_hash(&ob));
+    }
+
+    /// Snapshots returned by `GET /book` on clob.polymarket.com, with the hash the server sent.
+    const LIVE_BOOK_NO_TRADES: &str = r#"{"market":"0x4fbeb82e87381b790b835023e545aa79e387090659861aacf141634e1e6e1dfd","asset_id":"111966523548359336294713817136297046924543822926033174705323540443275725852299","timestamp":"1797445487326","hash":"73bb68e36ae503f443c2d0c42e3be29a89212bca","bids":[{"price":"0.04","size":"65"}],"asks":[{"price":"0.98","size":"1254"},{"price":"0.25","size":"19.55"},{"price":"0.24","size":"20"},{"price":"0.08","size":"151"}],"min_order_size":"5","tick_size":"0.01","neg_risk":false,"last_trade_price":""}"#;
+    const LIVE_BOOK_WITH_TRADES: &str = r#"{"market":"0x116ee20982ae62aa782ef12ebd6032fec1c2e8fdd720c6cccf52f330387e2624","asset_id":"7250009810857151945012925779624423775856530714275449832086699440753434052358","timestamp":"1797441408016","hash":"a2eac42e820f3f2eade30d250f0f77fcad343553","bids":[],"asks":[{"price":"0.98","size":"1250"},{"price":"0.97","size":"250"},{"price":"0.14","size":"95.89"},{"price":"0.13","size":"110"},{"price":"0.12","size":"30"},{"price":"0.11","size":"48.08"}],"min_order_size":"5","tick_size":"0.01","neg_risk":false,"last_trade_price":"0.050"}"#;
+
+    #[test]
+    fn orderbook_hash_matches_server_snapshot() {
+        for raw in [LIVE_BOOK_NO_TRADES, LIVE_BOOK_WITH_TRADES] {
+            let ob: OrderBookSummaryResponse = serde_json::from_str(raw).expect("valid book");
+            let server_hash = ob.hash.clone().expect("server hash");
+            assert_eq!(orderbook_summary_hash(&ob), server_hash);
+        }
     }
 
     #[test]
