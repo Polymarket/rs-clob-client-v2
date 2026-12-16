@@ -293,7 +293,13 @@ where
                 }
 
                 // Handle outgoing messages from subscriptions
-                Some(text) = sender_rx.recv() => {
+                outgoing = sender_rx.recv() => {
+                    let Some(text) = outgoing else {
+                        // Every sender is gone, so the client was dropped. Close the socket
+                        // and let `connection_loop` see the closed channel and stop.
+                        _ = write.send(Message::Close(None)).await;
+                        break;
+                    };
                     if write.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }

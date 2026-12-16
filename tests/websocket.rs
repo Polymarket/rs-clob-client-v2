@@ -1801,3 +1801,60 @@ mod message_parsing {
         }
     }
 }
+
+mod drop_cleanup {
+    use super::*;
+
+    /// Dropping the client (and its streams) should shut down the background
+    /// connection, so the server sees the socket close instead of it staying
+    /// open and reconnecting forever.
+    #[tokio::test]
+    async fn dropping_client_closes_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<String>();
+        let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let sub_tx = sub_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match ws.next().await {
+                            Some(Ok(Message::Text(text))) if text != "PING" => {
+                                drop(sub_tx.send(text.to_string()));
+                            }
+                            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                    _ = closed_tx.send(());
+                });
+            }
+        });
+
+        let client = Client::new(&format!("ws://{addr}/ws/market"), Config::default()).unwrap();
+        let stream = client
+            .subscribe_orderbook(vec![payloads::asset_id()])
+            .unwrap();
+
+        let sub = timeout(Duration::from_secs(2), sub_rx.recv()).await;
+        assert!(sub.unwrap().is_some(), "subscription was not sent");
+
+        drop(stream);
+        drop(client);
+
+        let closed = timeout(Duration::from_secs(2), closed_rx.recv()).await;
+        assert!(
+            closed.is_ok(),
+            "connection stayed open after the client was dropped"
+        );
+    }
+}
