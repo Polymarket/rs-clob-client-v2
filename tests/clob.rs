@@ -3195,6 +3195,56 @@ mod authenticated {
 
         Ok(())
     }
+
+    #[cfg(feature = "heartbeats")]
+    #[tokio::test]
+    async fn dropping_order_builder_should_not_stop_heartbeats() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+
+        server.mock(|when, then| {
+            when.method(GET).path("/auth/derive-api-key");
+            then.status(StatusCode::OK).json_body(json!({
+                "apiKey": API_KEY.to_string(),
+                "passphrase": PASSPHRASE,
+                "secret": SECRET
+            }));
+        });
+        let heartbeats = server.mock(|when, then| {
+            when.method(POST).path("/v1/heartbeats");
+            then.status(StatusCode::OK).json_body(json!({
+                "heartbeat_id": Uuid::new_v4(),
+                "error": null
+            }));
+        });
+
+        let config = Config::builder()
+            .heartbeat_interval(Duration::from_millis(20))
+            .build();
+        let client = Client::new(&server.base_url(), config)?
+            .authentication_builder(&signer)
+            .authenticate()
+            .await?;
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(heartbeats.calls() > 0);
+
+        // Building an order clones the client into the builder. Dropping that
+        // builder must not cancel the heartbeat task the original client owns.
+        drop(client.limit_order());
+
+        // Let any request that was already in flight finish before counting.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let before = heartbeats.calls();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(client.heartbeats_active());
+        assert!(
+            heartbeats.calls() >= before + 3,
+            "heartbeats stopped after an order builder was dropped"
+        );
+
+        Ok(())
+    }
 }
 
 mod builder_authenticated {

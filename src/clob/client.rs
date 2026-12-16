@@ -394,7 +394,12 @@ impl DroppingCancellationToken {
 #[cfg(feature = "heartbeats")]
 impl Drop for DroppingCancellationToken {
     fn drop(&mut self) {
-        if let Some((token, _)) = self.0.take() {
+        // Every clone of a `Client` (including the one held by an order builder) carries a copy
+        // of this token, so only the last copy may cancel the heartbeat task. `Arc::into_inner`
+        // returns `Some` for exactly one of the copies, even when several are dropped at once.
+        if let Some((token, rx)) = self.0.take()
+            && Arc::into_inner(rx).is_some()
+        {
             token.cancel();
         }
     }
