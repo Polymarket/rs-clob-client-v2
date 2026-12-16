@@ -84,10 +84,12 @@ impl SubscriptionManager {
 
     /// Start the reconnection handler that re-subscribes on connection recovery.
     pub fn start_reconnection_handler(self: &Arc<Self>) {
-        let this = Arc::clone(self);
+        // Hold only a weak reference so this task does not keep the manager (and the
+        // connection it owns) alive after the client is dropped.
+        let this = Arc::downgrade(self);
+        let mut state_rx = self.connection.state_receiver();
 
         tokio::spawn(async move {
-            let mut state_rx = this.connection.state_receiver();
             let mut was_connected = state_rx.borrow().is_connected();
 
             loop {
@@ -105,6 +107,9 @@ impl SubscriptionManager {
                             // Reconnect to subscriptions
                             #[cfg(feature = "tracing")]
                             tracing::debug!("RTDS reconnected, re-establishing subscriptions");
+                            let Some(this) = this.upgrade() else {
+                                break;
+                            };
                             this.resubscribe_all();
                         }
                         was_connected = true;
