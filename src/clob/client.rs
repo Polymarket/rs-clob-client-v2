@@ -1475,7 +1475,7 @@ impl Client<Unauthenticated> {
 
         let client = ReqwestClient::builder().default_headers(headers).build()?;
 
-        let geoblock_host = Url::parse(
+        let geoblock_host = crate::normalize_host(
             config
                 .geoblock_host
                 .as_deref()
@@ -1485,7 +1485,7 @@ impl Client<Unauthenticated> {
         Ok(Self {
             inner: Arc::new(ClientInner {
                 config,
-                host: Url::parse(host)?,
+                host: crate::normalize_host(host)?,
                 geoblock_host,
                 client,
                 tick_sizes: DashMap::new(),

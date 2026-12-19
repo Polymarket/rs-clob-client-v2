@@ -252,6 +252,23 @@ impl<T: Serialize> ToQueryParams for T {}
     feature = "data",
     feature = "gamma"
 ))]
+fn normalize_host(host: &str) -> Result<url::Url> {
+    let mut url = url::Url::parse(host)?;
+
+    // HTTP clients append endpoint paths directly to the base URL.
+    if matches!(url.scheme(), "http" | "https") && !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+
+    Ok(url)
+}
+
+#[cfg(any(
+    feature = "bridge",
+    feature = "clob",
+    feature = "data",
+    feature = "gamma"
+))]
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(
@@ -317,6 +334,46 @@ async fn request<Response: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        feature = "bridge",
+        feature = "clob",
+        feature = "data",
+        feature = "gamma"
+    ))]
+    #[test]
+    fn normalize_host_should_preserve_url_components() -> Result<()> {
+        for (input, expected) in [
+            ("https://x.test", "https://x.test/"),
+            ("https://x.test/", "https://x.test/"),
+            ("https://x.test/prefix", "https://x.test/prefix/"),
+            ("https://x.test/prefix/", "https://x.test/prefix/"),
+            ("https://x.test/a//b", "https://x.test/a//b/"),
+            ("https://x.test/a//", "https://x.test/a//"),
+            (
+                "https://x.test/a%2Fb/%2520/%3f/%23",
+                "https://x.test/a%2Fb/%2520/%3f/%23/",
+            ),
+            (
+                "https://x.test/café avec espaces",
+                "https://x.test/caf%C3%A9%20avec%20espaces/",
+            ),
+            (
+                "https://x.test:444/a%20b?token=a%2Fb&x=1#frag%20ment",
+                "https://x.test:444/a%20b/?token=a%2Fb&x=1#frag%20ment",
+            ),
+            ("https://x.test/prefix?#", "https://x.test/prefix/?#"),
+            ("http://x.test/prefix", "http://x.test/prefix/"),
+            ("mailto:user@x.test", "mailto:user@x.test"),
+        ] {
+            let normalized = normalize_host(input)?;
+            assert_eq!(normalized.as_str(), expected);
+            assert_eq!(normalize_host(normalized.as_str())?, normalized);
+        }
+
+        normalize_host("not-a-valid-url").expect_err("invalid URL should fail");
+        Ok(())
+    }
 
     #[test]
     fn config_contains_polygon_exchange_v3() {
