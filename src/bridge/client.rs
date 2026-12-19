@@ -64,7 +64,7 @@ impl Client {
         let client = ReqwestClient::builder().default_headers(headers).build()?;
 
         Ok(Self {
-            host: Url::parse(host)?,
+            host: crate::normalize_host(host)?,
             client,
         })
     }

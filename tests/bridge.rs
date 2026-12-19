@@ -219,6 +219,28 @@ mod supported_assets {
     }
 
     #[tokio::test]
+    async fn supported_assets_with_prefixed_host_should_succeed() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let host = format!("{}/prefix", server.base_url());
+        let client = Client::new(&host)?;
+        assert_eq!(client.host().as_str(), format!("{host}/"));
+
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/prefix/supported-assets");
+            then.status(StatusCode::OK)
+                .json_body(json!({"supportedAssets": []}));
+        });
+
+        assert_eq!(
+            client.supported_assets().await?.supported_assets,
+            Vec::<SupportedAsset>::new()
+        );
+        mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn supported_assets_server_error_should_fail() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = Client::new(&server.base_url())?;

@@ -361,6 +361,7 @@ mod events {
     use polymarket_client_sdk_v2::gamma::{
         Client,
         types::request::{EventByIdRequest, EventBySlugRequest, EventsRequest},
+        types::response::Event,
     };
     use reqwest::StatusCode;
     use serde_json::json;
@@ -391,6 +392,33 @@ mod events {
         assert_eq!(response[0].id, "123");
         assert_eq!(response[0].title, Some("Test Event".to_owned()));
         mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn events_with_prefixed_host_should_succeed() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let host = format!("{}/prefix", server.base_url());
+        let client = Client::new(&host)?;
+        assert_eq!(client.host().as_str(), format!("{host}/"));
+
+        let events = server.mock(|when, then| {
+            when.method(GET)
+                .path("/prefix/events")
+                .query_param("active", "true");
+            then.status(StatusCode::OK).json_body(json!([]));
+        });
+        let status = server.mock(|when, then| {
+            when.method(GET).path("/prefix/status");
+            then.status(StatusCode::OK).body("OK");
+        });
+
+        let request = EventsRequest::builder().active(true).build();
+        assert_eq!(client.events(&request).await?, Vec::<Event>::new());
+        assert_eq!(client.status().await?, "OK");
+        events.assert();
+        status.assert();
 
         Ok(())
     }

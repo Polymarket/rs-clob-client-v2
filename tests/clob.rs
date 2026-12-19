@@ -110,6 +110,33 @@ mod unauthenticated {
     }
 
     #[tokio::test]
+    async fn midpoint_with_prefixed_host_should_succeed() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let host = format!("{}/prefix", server.base_url());
+        let client = Client::new(&host, Config::default())?;
+        assert_eq!(client.host().as_str(), format!("{host}/"));
+
+        let midpoint = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/prefix/midpoint")
+                .query_param("token_id", token_1().to_string());
+            then.status(StatusCode::OK).json_body(json!({"mid": "0.5"}));
+        });
+        let health = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/prefix/");
+            then.status(StatusCode::OK).body("\"OK\"");
+        });
+
+        let request = MidpointRequest::builder().token_id(token_1()).build();
+        assert_eq!(client.midpoint(&request).await?.mid, dec!(0.5));
+        assert_eq!(client.ok().await?, "OK");
+        midpoint.assert();
+        health.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn midpoints_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = Client::new(&server.base_url(), Config::default())?;
@@ -1393,6 +1420,31 @@ mod unauthenticated {
     }
 
     #[tokio::test]
+    async fn check_geoblock_with_prefixed_host_should_succeed() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let config = Config::builder()
+            .geoblock_host(format!("{}/gateway", server.base_url()))
+            .build();
+        let client = Client::new(&server.base_url(), config)?;
+
+        let mock = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/gateway/api/geoblock");
+            then.status(StatusCode::OK).json_body(json!({
+                "blocked": false,
+                "ip": "192.168.1.1",
+                "country": "US",
+                "region": "NY"
+            }));
+        });
+
+        assert!(!client.check_geoblock().await?.blocked);
+        mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn check_geoblock_blocked_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();
         let config = Config::builder().geoblock_host(server.base_url()).build();
@@ -1472,6 +1524,46 @@ mod authenticated {
 
         assert_eq!(response, expected);
         mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticated_client_with_prefixed_host_should_succeed() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let host = format!("{}/prefix", server.base_url());
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+
+        let create_key = server.mock(|when, then| {
+            when.method(POST).path("/prefix/auth/api-key");
+            then.status(StatusCode::OK).json_body(json!({
+                "apiKey": API_KEY,
+                "passphrase": PASSPHRASE,
+                "secret": SECRET
+            }));
+        });
+        let api_keys = server.mock(|when, then| {
+            when.method(GET)
+                .path("/prefix/auth/api-keys")
+                .header(POLY_API_KEY, API_KEY);
+            then.status(StatusCode::OK)
+                .json_body(json!({"apiKeys": [API_KEY]}));
+        });
+
+        let client = Client::new(&host, Config::default())?
+            .authentication_builder(&signer)
+            .authenticate()
+            .await?;
+        assert_eq!(client.host().as_str(), format!("{host}/"));
+        assert_eq!(
+            client.api_keys().await?,
+            ApiKeysResponse::builder().keys(vec![API_KEY]).build()
+        );
+        create_key.assert();
+        api_keys.assert();
+
+        let client = client.deauthenticate().await?;
+        assert_eq!(client.host().as_str(), format!("{host}/"));
 
         Ok(())
     }

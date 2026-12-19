@@ -135,6 +135,33 @@ mod positions {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn positions_with_prefixed_host_should_succeed() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let host = format!("{}/prefix", server.base_url());
+        let client = Client::new(&host)?;
+        assert_eq!(client.host().as_str(), format!("{host}/"));
+
+        let positions = server.mock(|when, then| {
+            when.method(GET)
+                .path("/prefix/positions")
+                .query_param("user", "0x1234567890abcdef1234567890abcdef12345678");
+            then.status(StatusCode::OK).json_body(json!([]));
+        });
+        let health = server.mock(|when, then| {
+            when.method(GET).path("/prefix/");
+            then.status(StatusCode::OK).json_body(json!({"data": "OK"}));
+        });
+
+        let request = PositionsRequest::builder().user(test_user()).build();
+        assert!(client.positions(&request).await?.is_empty());
+        assert_eq!(client.health().await?.data, "OK");
+        positions.assert();
+        health.assert();
+
+        Ok(())
+    }
 }
 
 mod trades {
