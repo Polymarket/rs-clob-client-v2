@@ -136,6 +136,30 @@ impl Client<Unauthenticated> {
 
 // Methods available in any state
 impl<S: State> Client<S> {
+    /// Subscribes to all market-specific events (orderbooks and price changes) for specified asset_id.
+    ///
+    /// Returns a stream of raw WebSocket messages containing all market events.
+    /// Use this for comprehensive monitoring of all trading activity.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset_ids` - List of asset/token IDs to monitor
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the subscription cannot be created, the WebSocket
+    /// connection is not established, or authentication fails.
+    pub fn subscribe_market_events(
+        &self,
+        asset_ids: Vec<U256>,
+    ) -> Result<impl Stream<Item = Result<WsMessage>> + use<S>> {
+        let resources = self.inner.get_or_create_channel(ChannelType::Market)?;
+
+        resources
+            .subscriptions
+            .subscribe_market(asset_ids)
+    }
+
     /// Subscribes to real-time orderbook updates for specified market assets.
     ///
     /// Returns a stream of orderbook snapshots showing all bid and ask levels.
