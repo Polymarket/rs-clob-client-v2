@@ -1639,6 +1639,164 @@ mod custom_features {
         let mr = result.unwrap().unwrap().unwrap();
         assert_eq!(mr.id, "12345");
     }
+
+    #[tokio::test]
+    async fn subsequent_custom_feature_subscription_sends_update_for_existing_asset() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+        let asset_id = payloads::asset_id();
+
+        // Initial subscription without custom features
+        let _book_stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let first_sub = server.recv_subscription().await.unwrap();
+        assert!(
+            first_sub.contains(&asset_id.to_string()),
+            "Initial subscription should contain asset_id, got: {first_sub}"
+        );
+        assert!(
+            !first_sub.contains("custom_feature_enabled"),
+            "Initial orderbook subscription should not enable custom features, got: {first_sub}"
+        );
+
+        // Subsequent custom-feature subscription for the same asset must send an update
+        let stream = client.subscribe_market_resolutions(vec![asset_id]).unwrap();
+        let mut stream = Box::pin(stream);
+
+        let second_sub = server.recv_subscription().await.unwrap();
+        assert!(
+            second_sub.contains("\"type\":\"market\""),
+            "Upgrade request should target market channel, got: {second_sub}"
+        );
+        assert!(
+            second_sub.contains(&asset_id.to_string()),
+            "Upgrade request should include already-subscribed asset_id, got: {second_sub}"
+        );
+        assert!(
+            second_sub.contains("\"custom_feature_enabled\":true"),
+            "Upgrade request should enable custom_feature_enabled, got: {second_sub}"
+        );
+
+        // Stream should receive resolution messages once custom features are enabled
+        server.send(&market_resolved().to_string());
+        let result = timeout(Duration::from_secs(2), stream.next()).await;
+        let mr = result.unwrap().unwrap().unwrap();
+        assert_eq!(mr.id, "12345");
+    }
+
+    #[tokio::test]
+    async fn mixed_custom_feature_subscription_upgrades_existing_and_subscribes_new_assets() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+        let asset_id = payloads::asset_id();
+        let other_asset_id = payloads::other_asset_id();
+
+        let _book_stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let _: Option<String> = server.recv_subscription().await;
+
+        let stream = client
+            .subscribe_best_bid_ask(vec![asset_id, other_asset_id])
+            .unwrap();
+        let mut stream = Box::pin(stream);
+
+        let second_sub = server.recv_subscription().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&second_sub).unwrap();
+        let wire_assets: Vec<String> = parsed["assets_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            wire_assets,
+            vec![asset_id.to_string(), other_asset_id.to_string()],
+            "Upgrade request should include both already-subscribed and newly-subscribed assets"
+        );
+        assert_eq!(
+            parsed["custom_feature_enabled"],
+            json!(true),
+            "Upgrade request should enable custom_feature_enabled"
+        );
+
+        server.send(&best_bid_ask().to_string());
+        let result = timeout(Duration::from_secs(2), stream.next()).await;
+        let bba = result.unwrap().unwrap().unwrap();
+        assert_eq!(bba.asset_id, asset_id);
+    }
+
+    #[tokio::test]
+    async fn custom_feature_subscription_multiplexes_after_already_enabled() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+        let asset_id = payloads::asset_id();
+        let other_asset_id = payloads::other_asset_id();
+
+        // Enable custom features on the first subscription
+        let _res_stream = client.subscribe_market_resolutions(vec![asset_id]).unwrap();
+        let first_sub = server.recv_subscription().await.unwrap();
+        assert!(
+            first_sub.contains("\"custom_feature_enabled\":true"),
+            "First subscription should enable custom_feature_enabled, got: {first_sub}"
+        );
+
+        // Subsequent subscriptions for the same asset should multiplex without extra frames
+        let _book_stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let _bba_stream = client.subscribe_best_bid_ask(vec![asset_id]).unwrap();
+
+        // Subscribing to a different asset should be the very next frame received by the server
+        let _nm_stream = client.subscribe_new_markets(vec![other_asset_id]).unwrap();
+        let next_sub = server.recv_subscription().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&next_sub).unwrap();
+        assert_eq!(
+            parsed["assets_ids"],
+            json!([other_asset_id.to_string()]),
+            "Multiplexed subscriptions should not re-send asset_id, got: {next_sub}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subsequent_custom_feature_subscription_upgrades_asset_after_other_asset_enabled_it() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+        let asset_id = payloads::asset_id();
+        let other_asset_id = payloads::other_asset_id();
+
+        // Subscribe asset_id without custom features
+        let _book_stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let _: Option<String> = server.recv_subscription().await;
+
+        // Subscribe other_asset_id with custom features enabled
+        let _other_res_stream = client
+            .subscribe_market_resolutions(vec![other_asset_id])
+            .unwrap();
+        let other_sub = server.recv_subscription().await.unwrap();
+        assert!(
+            other_sub.contains("\"custom_feature_enabled\":true"),
+            "Second subscription should enable custom_feature_enabled for other_asset_id, got: {other_sub}"
+        );
+
+        // Now subscribe to custom features for asset_id — must still send an upgrade request
+        let _bba_stream = client.subscribe_best_bid_ask(vec![asset_id]).unwrap();
+        let upgrade_sub = server.recv_subscription().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&upgrade_sub).unwrap();
+        assert_eq!(
+            parsed["assets_ids"],
+            json!([asset_id.to_string()]),
+            "Upgrade request should target asset_id, got: {upgrade_sub}"
+        );
+        assert_eq!(
+            parsed["custom_feature_enabled"],
+            json!(true),
+            "Upgrade request should enable custom_feature_enabled, got: {upgrade_sub}"
+        );
+    }
 }
 
 mod message_parsing {
