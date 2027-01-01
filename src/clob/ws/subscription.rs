@@ -71,13 +71,20 @@ pub enum ChannelType {
     User,
 }
 
+/// Per-asset subscription tracking for multiplexing and feature upgrades.
+#[derive(Debug, Clone, Copy)]
+struct AssetSubscription {
+    refcount: usize,
+    custom_features: bool,
+}
+
 /// Manages active subscriptions and routes messages to subscribers.
 pub struct SubscriptionManager {
     connection: ConnectionManager<WsMessage, Arc<InterestTracker>>,
     active_subs: DashMap<String, SubscriptionInfo>,
     interest: Arc<InterestTracker>,
-    /// Subscribed assets with reference counts (for multiplexing)
-    subscribed_assets: DashMap<U256, usize>,
+    /// Subscribed assets with reference counts and custom-feature state (for multiplexing)
+    subscribed_assets: DashMap<U256, AssetSubscription>,
     /// Subscribed markets with reference counts (for multiplexing)
     subscribed_markets: DashMap<B256, usize>,
     last_auth: Arc<RwLock<Option<Credentials>>>,
@@ -222,46 +229,76 @@ impl SubscriptionManager {
             .into());
         }
 
-        self.interest.add(MessageInterest::MARKET);
+        // Track whether this call flips the connection-wide custom_features_enabled flag
+        let newly_enabled_custom_features =
+            custom_features && !self.custom_features_enabled.swap(true, Ordering::AcqRel);
 
-        // Track if custom features are enabled (for re-subscription on reconnect)
-        if custom_features {
-            self.custom_features_enabled.store(true, Ordering::Relaxed);
-        }
-
-        // Increment refcounts and determine which assets are truly new
-        let new_assets: Vec<U256> = asset_ids
-            .iter()
-            .filter_map(|id| match self.subscribed_assets.entry(*id) {
+        // Increment refcounts and collect assets that need a server subscription request:
+        // - newly subscribed assets, or
+        // - already-subscribed assets that have not yet had custom features enabled when
+        //   `custom_features` is true.
+        let mut assets_to_subscribe = Vec::new();
+        let mut upgraded_assets = Vec::new();
+        for id in &asset_ids {
+            match self.subscribed_assets.entry(*id) {
                 Entry::Occupied(mut o) => {
-                    *o.get_mut() += 1;
-                    None
+                    let state = o.get_mut();
+                    state.refcount += 1;
+                    if custom_features && !state.custom_features {
+                        state.custom_features = true;
+                        assets_to_subscribe.push(*id);
+                        upgraded_assets.push(*id);
+                    }
                 }
                 Entry::Vacant(v) => {
-                    v.insert(1);
-                    Some(id.to_owned())
+                    v.insert(AssetSubscription {
+                        refcount: 1,
+                        custom_features,
+                    });
+                    assets_to_subscribe.push(*id);
                 }
-            })
-            .collect();
+            }
+        }
 
-        // Only send subscription request for new assets
-        if new_assets.is_empty() {
+        // Only skip sending when all assets are already subscribed with sufficient features
+        if assets_to_subscribe.is_empty() {
             #[cfg(feature = "tracing")]
             tracing::debug!("All requested assets already subscribed, multiplexing");
         } else {
             #[cfg(feature = "tracing")]
             tracing::debug!(
-                count = new_assets.len(),
-                ?new_assets,
+                count = assets_to_subscribe.len(),
+                ?assets_to_subscribe,
                 custom_features,
-                "Subscribing to new market assets"
+                "Subscribing to market assets"
             );
-            let mut request = SubscriptionRequest::market(new_assets);
+            let mut request = SubscriptionRequest::market(assets_to_subscribe);
             if custom_features {
                 request = request.with_custom_features(true);
             }
-            self.connection.send(&request)?;
+            if let Err(err) = self.connection.send(&request) {
+                for id in &asset_ids {
+                    if let Entry::Occupied(mut entry) = self.subscribed_assets.entry(*id) {
+                        let state = entry.get_mut();
+                        state.refcount = state.refcount.saturating_sub(1);
+                        if state.refcount == 0 {
+                            entry.remove();
+                        }
+                    }
+                }
+                for id in upgraded_assets {
+                    if let Some(mut entry) = self.subscribed_assets.get_mut(&id) {
+                        entry.custom_features = false;
+                    }
+                }
+                if newly_enabled_custom_features {
+                    self.custom_features_enabled.store(false, Ordering::Release);
+                }
+                return Err(err);
+            }
         }
+
+        self.interest.add(MessageInterest::MARKET);
 
         // Register subscription
         let sub_id = format!(
@@ -462,9 +499,9 @@ impl SubscriptionManager {
         // Using Entry API to prevent TOCTOU race between decrement and removal
         for id in asset_ids {
             if let Entry::Occupied(mut entry) = self.subscribed_assets.entry(*id) {
-                let refcount = entry.get_mut();
-                *refcount = refcount.saturating_sub(1);
-                if *refcount == 0 {
+                let state = entry.get_mut();
+                state.refcount = state.refcount.saturating_sub(1);
+                if state.refcount == 0 {
                     entry.remove();
                     to_unsubscribe.push(*id);
                 }
@@ -561,5 +598,111 @@ impl SubscriptionManager {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::ws::config::ReconnectConfig;
+
+    async fn closed_connection_manager() -> (
+        ConnectionManager<WsMessage, Arc<InterestTracker>>,
+        Arc<InterestTracker>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let config = crate::ws::config::Config {
+            heartbeat_interval: Duration::from_secs(60),
+            heartbeat_timeout: Duration::from_secs(60),
+            reconnect: ReconnectConfig {
+                max_attempts: Some(2),
+                initial_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(20),
+                backoff_multiplier: 1.0,
+            },
+        };
+        let interest = Arc::new(InterestTracker::new());
+        let connection = ConnectionManager::new(
+            format!("ws://127.0.0.1:{port}/ws/market"),
+            config,
+            Arc::clone(&interest),
+        )
+        .unwrap();
+
+        let mut state_rx = connection.state_receiver();
+        state_rx
+            .wait_for(|state| matches!(state, ConnectionState::Reconnecting { .. }))
+            .await
+            .unwrap();
+        state_rx
+            .wait_for(|state| matches!(state, ConnectionState::Disconnected))
+            .await
+            .unwrap();
+        // Let the connection_loop task drop `sender_rx` after broadcasting Disconnected.
+        tokio::task::yield_now().await;
+
+        (connection, interest)
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_rolls_back_asset_state_and_custom_features_flag() {
+        let (connection, interest) = closed_connection_manager().await;
+        let manager = SubscriptionManager::new(connection, Arc::clone(&interest));
+
+        let asset = U256::from(12345_u64);
+        let err = manager
+            .subscribe_market_with_options(vec![asset], true)
+            .err();
+        assert!(err.is_some(), "subscribe should fail on closed connection");
+        assert!(
+            !manager.has_subscriptions(ChannelType::Market),
+            "failed subscribe should not leave asset registered"
+        );
+        assert!(
+            !manager.custom_features_enabled.load(Ordering::Acquire),
+            "failed subscribe should roll back custom_features_enabled"
+        );
+        assert!(
+            interest.get().is_empty(),
+            "failed subscribe should not register message interest"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_upgrade_preserves_existing_subscription_state() {
+        let (connection, interest) = closed_connection_manager().await;
+        let manager = SubscriptionManager::new(connection, interest);
+
+        let asset = U256::from(67890_u64);
+        // Seed an existing non-custom-feature subscription entry directly.
+        manager.subscribed_assets.insert(
+            asset,
+            AssetSubscription {
+                refcount: 1,
+                custom_features: false,
+            },
+        );
+
+        let err = manager
+            .subscribe_market_with_options(vec![asset, asset], true)
+            .err();
+        assert!(err.is_some(), "upgrade should fail on closed connection");
+
+        let entry = manager.subscribed_assets.get(&asset).unwrap();
+        assert_eq!(
+            entry.refcount, 1,
+            "refcount should be restored after failed upgrade"
+        );
+        assert!(
+            !entry.custom_features,
+            "custom_features flag should be restored to false after failed upgrade"
+        );
     }
 }
