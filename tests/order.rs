@@ -3477,6 +3477,108 @@ mod market {
         assert_eq!(msg, "Sell Orders must specify their `amount`s in shares");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn should_fail_on_gtc_and_gtd_even_with_explicit_price() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        let book_mock = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/book");
+            then.status(StatusCode::OK);
+        });
+
+        for order_type in [OrderType::GTC, OrderType::GTD] {
+            let err = client
+                .market_order()
+                .token_id(token_1())
+                .amount(Amount::usdc(dec!(100))?)
+                .price(dec!(0.5))
+                .side(Side::Buy)
+                .order_type(order_type)
+                .build()
+                .await
+                .unwrap_err();
+            let msg = &err.downcast_ref::<Validation>().unwrap().reason;
+
+            assert_eq!(
+                msg,
+                "Cannot set an order type other than FAK/FOK for a market order"
+            );
+        }
+
+        book_mock.assert_calls(0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn market_order_rejects_invalid_order_type_and_sell_usdc_before_fetching_book()
+    -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        let book_mock = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/book");
+            then.status(StatusCode::OK);
+        });
+
+        let gtc_err = client
+            .market_order()
+            .token_id(token_1())
+            .amount(Amount::shares(dec!(100))?)
+            .side(Side::Sell)
+            .order_type(OrderType::GTC)
+            .build()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            gtc_err.downcast_ref::<Validation>().unwrap().reason,
+            "Cannot set an order type other than FAK/FOK for a market order"
+        );
+
+        let sell_usdc_err = client
+            .market_order()
+            .token_id(token_1())
+            .amount(Amount::usdc(dec!(100))?)
+            .side(Side::Sell)
+            .build()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sell_usdc_err.downcast_ref::<Validation>().unwrap().reason,
+            "Sell Orders must specify their `amount`s in shares"
+        );
+
+        book_mock.assert_calls(0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn market_order_should_fail_when_computed_amount_truncates_to_zero() -> anyhow::Result<()>
+    {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        ensure_requirements(&server, token_1(), TickSize::Hundredth);
+
+        let err = client
+            .market_order()
+            .token_id(token_1())
+            .amount(Amount::usdc(dec!(0.000001))?)
+            .price(dec!(0.5))
+            .side(Side::Buy)
+            .build()
+            .await
+            .unwrap_err();
+        let msg = &err.downcast_ref::<Validation>().unwrap().reason;
+
+        assert_eq!(
+            msg,
+            "Order amount 0.000001 at price 0.50 is too small and truncates to zero"
+        );
+
+        Ok(())
+    }
 }
 
 /// V2 order tests — covers the new V2 order structure, fields, serialization,
