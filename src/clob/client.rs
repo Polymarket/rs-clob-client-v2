@@ -566,7 +566,8 @@ impl<S: State> Client<S> {
         &self.inner.host
     }
 
-    /// Invalidates all internal caches (tick sizes, neg risk flags, and fee rates).
+    /// Invalidates all internal caches (tick sizes, neg risk flags, fee rates, market metadata,
+    /// and protocol version).
     ///
     /// This method clears the cached market configuration data, forcing subsequent
     /// requests to fetch fresh data from the API. Use this when you suspect
@@ -574,8 +575,11 @@ impl<S: State> Client<S> {
     pub fn invalidate_internal_caches(&self) {
         self.inner.tick_sizes.clear();
         self.inner.fee_rate_bps.clear();
+        self.inner.fee_infos.clear();
+        self.inner.token_condition_map.clear();
         self.inner.neg_risk.clear();
         self.inner.builder_fee_rates.clear();
+        self.inner.cached_version.store(0, Ordering::Release);
     }
 
     /// Pre-populates the tick size cache for a token, avoiding the HTTP call.
@@ -696,7 +700,7 @@ impl<S: State> Client<S> {
         }
 
         if !force {
-            let cached = self.inner.cached_version.load(Ordering::Relaxed);
+            let cached = self.inner.cached_version.load(Ordering::Acquire);
             if cached != 0 {
                 return Ok(cached);
             }
@@ -709,7 +713,7 @@ impl<S: State> Client<S> {
         let body: VersionBody = crate::request(&self.inner.client, request, None).await?;
         self.inner
             .cached_version
-            .store(body.version, Ordering::Relaxed);
+            .store(body.version, Ordering::Release);
         Ok(body.version)
     }
 

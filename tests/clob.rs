@@ -505,6 +505,110 @@ mod unauthenticated {
     }
 
     #[tokio::test]
+    async fn invalidate_caches_should_clear_fee_info_and_token_condition_caches()
+    -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = Client::new(&server.base_url(), Config::default())?;
+        let condition_id =
+            b256!("4c27acaae6b9528e6121c226f0c7e253073c0ecdee87eed1bca5b2fe4028e6ee");
+        let condition_id_str = condition_id.to_string();
+
+        let market_by_token_mock = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/markets-by-token/{}", token_1()));
+            then.status(StatusCode::OK).json_body(json!({
+                "condition_id": condition_id_str,
+                "primary_token_id": token_1().to_string(),
+                "secondary_token_id": token_2().to_string(),
+            }));
+        });
+
+        let mut cmi_mock_v1 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/clob-markets/{condition_id_str}"));
+            then.status(StatusCode::OK).json_body(json!({
+                "c": condition_id_str,
+                "t": [
+                    { "t": token_1().to_string(), "o": "Yes" },
+                    { "t": token_2().to_string(), "o": "No" }
+                ],
+                "mts": 0.01,
+                "mos": 5,
+                "nr": false,
+                "fd": { "r": 0.03, "e": 1, "to": true }
+            }));
+        });
+
+        // First call primes token_condition_map and fee_infos caches.
+        assert_eq!(client.fee_exponent(token_1()).await?, 1);
+        assert_eq!(client.fee_exponent(token_1()).await?, 1);
+        market_by_token_mock.assert_calls(1);
+        cmi_mock_v1.assert_calls(1);
+
+        cmi_mock_v1.delete();
+        let cmi_mock_v2 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/clob-markets/{condition_id_str}"));
+            then.status(StatusCode::OK).json_body(json!({
+                "c": condition_id_str,
+                "t": [
+                    { "t": token_1().to_string(), "o": "Yes" },
+                    { "t": token_2().to_string(), "o": "No" }
+                ],
+                "mts": 0.001,
+                "mos": 5,
+                "nr": false,
+                "fd": { "r": 0.05, "e": 2, "to": true }
+            }));
+        });
+
+        // Invalidation must clear fee_infos and token_condition_map so metadata is re-fetched.
+        client.invalidate_internal_caches();
+
+        assert_eq!(client.fee_exponent(token_1()).await?, 2);
+        market_by_token_mock.assert_calls(2);
+        cmi_mock_v2.assert_calls(1);
+
+        // Tick size cache should also reflect the refreshed market metadata.
+        assert_eq!(
+            client.tick_size(token_1()).await?.minimum_tick_size,
+            TickSize::Thousandth
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalidate_caches_should_clear_version_cache() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = Client::new(&server.base_url(), Config::default())?;
+
+        let mut version_mock_v1 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/version");
+            then.status(StatusCode::OK)
+                .json_body(json!({ "version": 1 }));
+        });
+
+        assert_eq!(client.version().await?, 1);
+        assert_eq!(client.version().await?, 1);
+        version_mock_v1.assert_calls(1);
+
+        version_mock_v1.delete();
+        let version_mock_v2 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/version");
+            then.status(StatusCode::OK)
+                .json_body(json!({ "version": 2 }));
+        });
+
+        client.invalidate_internal_caches();
+
+        assert_eq!(client.version().await?, 2);
+        version_mock_v2.assert_calls(1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn order_book_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = Client::new(&server.base_url(), Config::default())?;
