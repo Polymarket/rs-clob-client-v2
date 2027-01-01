@@ -503,24 +503,15 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
             })
             .await?;
 
-        if !matches!(order_type, OrderType::FAK | OrderType::FOK) {
-            return Err(Error::validation(
-                "Cannot set an order type other than FAK/FOK for a market order",
-            ));
-        }
-
-        let (levels, amount_inner) = match side {
-            Side::Buy => (&book.asks, amount.0),
-            Side::Sell => match amount.0 {
-                a @ AmountInner::Shares(_) => (&book.bids, a),
-                AmountInner::Usdc(_) => {
-                    return Err(Error::validation(
-                        "Sell Orders must specify their `amount`s in shares",
-                    ));
-                }
-            },
-
-            side => return Err(Error::validation(format!("Invalid side: {side}"))),
+        let (levels, amount_inner) = match (side, amount.0) {
+            (Side::Buy, a) => (&book.asks, a),
+            (Side::Sell, a @ AmountInner::Shares(_)) => (&book.bids, a),
+            (Side::Sell, AmountInner::Usdc(_)) => {
+                return Err(Error::validation(
+                    "Sell Orders must specify their `amount`s in shares",
+                ));
+            }
+            (side, _) => return Err(Error::validation(format!("Invalid side: {side}"))),
         };
 
         if levels.is_empty() {
@@ -570,10 +561,22 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
             .ok_or_else(|| Error::validation("Unable to build Order due to missing amount"))?;
 
         let order_type = self.order_type.clone().unwrap_or(OrderType::FAK);
+        if !matches!(order_type, OrderType::FAK | OrderType::FOK) {
+            return Err(Error::validation(
+                "Cannot set an order type other than FAK/FOK for a market order",
+            ));
+        }
+
         let post_only = self.post_only;
         if post_only == Some(true) {
             return Err(Error::validation(
                 "postOnly is only supported for limit orders",
+            ));
+        }
+
+        if matches!((side, amount.0), (Side::Sell, AmountInner::Usdc(_))) {
+            return Err(Error::validation(
+                "Sell Orders must specify their `amount`s in shares",
             ));
         }
 
@@ -634,6 +637,11 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
         };
 
         let raw_amount = amount.as_inner();
+        if raw_amount.is_sign_negative() || raw_amount.is_zero() {
+            return Err(Error::validation(format!(
+                "Unable to build Order: amount {raw_amount} must be positive"
+            )));
+        }
 
         let (taker_amount, maker_amount) = match (side, amount.0) {
             (Side::Buy, AmountInner::Usdc(_)) => {
@@ -655,6 +663,12 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
             }
             (side, _) => return Err(Error::validation(format!("Invalid side: {side}"))),
         };
+
+        if maker_amount.is_zero() || taker_amount.is_zero() {
+            return Err(Error::validation(format!(
+                "Order amount {raw_amount} at price {price} is too small and truncates to zero"
+            )));
+        }
 
         let salt = to_ieee_754_int((self.salt_generator)());
 

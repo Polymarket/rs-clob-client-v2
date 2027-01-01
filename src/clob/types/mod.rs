@@ -178,7 +178,19 @@ impl AmountInner {
 pub struct Amount(pub(crate) AmountInner);
 
 impl Amount {
+    /// Creates a USDC-denominated amount.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `value` is not strictly positive or has more than [`USDC_DECIMALS`]
+    /// decimal places.
     pub fn usdc(value: Decimal) -> Result<Amount> {
+        if value.is_sign_negative() || value.is_zero() {
+            return Err(Error::validation(format!(
+                "Unable to build Amount: USDC amount {value} must be positive"
+            )));
+        }
+
         let normalized = value.normalize();
         if normalized.scale() > USDC_DECIMALS {
             return Err(Error::validation(format!(
@@ -195,8 +207,15 @@ impl Amount {
     ///
     /// # Errors
     ///
-    /// Returns an error if a non-zero `value` rounds down to zero.
+    /// Returns an error if `value` is not strictly positive or if a non-zero `value` rounds down
+    /// to zero.
     pub fn shares(value: Decimal) -> Result<Amount> {
+        if value.is_sign_negative() || value.is_zero() {
+            return Err(Error::validation(format!(
+                "Unable to build Amount: share amount {value} must be positive"
+            )));
+        }
+
         let rounded = round_down_to_lot_size(value)?;
 
         Ok(Amount(AmountInner::Shares(rounded.normalize())))
@@ -1044,6 +1063,34 @@ mod tests {
             message.reason,
             format!("Unable to build Amount with 7 decimal points, must be <= {USDC_DECIMALS}")
         );
+    }
+
+    #[test]
+    fn non_positive_usdc_amount_should_fail() {
+        for value in [dec!(0), dec!(-10), dec!(-0.01)] {
+            let Err(err) = Amount::usdc(value) else {
+                panic!("expected error for non-positive USDC amount {value}");
+            };
+            let message = err.downcast_ref::<Validation>().unwrap();
+            assert_eq!(
+                message.reason,
+                format!("Unable to build Amount: USDC amount {value} must be positive")
+            );
+        }
+    }
+
+    #[test]
+    fn non_positive_shares_amount_should_fail() {
+        for value in [dec!(0), dec!(-10), dec!(-0.01)] {
+            let Err(err) = Amount::shares(value) else {
+                panic!("expected error for non-positive share amount {value}");
+            };
+            let message = err.downcast_ref::<Validation>().unwrap();
+            assert_eq!(
+                message.reason,
+                format!("Unable to build Amount: share amount {value} must be positive")
+            );
+        }
     }
 
     #[test]
