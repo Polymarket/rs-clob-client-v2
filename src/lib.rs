@@ -270,19 +270,19 @@ async fn request<Response: DeserializeOwned>(
     headers: Option<HeaderMap>,
 ) -> Result<Response> {
     let method = request.method().clone();
-    let path = request.url().path().to_owned();
 
     if let Some(h) = headers {
         request.headers_mut().extend(h);
     }
 
-    let response = client.execute(request).await?;
+    let mut response = client.execute(request).await?;
     let status_code = response.status();
 
     #[cfg(feature = "tracing")]
     tracing::Span::current().record("status_code", status_code.as_u16());
 
     if !status_code.is_success() {
+        let path = response.url().path().to_owned();
         let message = response.text().await.unwrap_or_default();
 
         #[cfg(feature = "tracing")]
@@ -297,12 +297,13 @@ async fn request<Response: DeserializeOwned>(
         return Err(Error::status(status_code, method, path, message));
     }
 
-    let json_value = response.json::<serde_json::Value>().await?;
-    let response_data: Option<Response> = serde_helpers::deserialize_with_warnings(json_value)?;
+    let response_data: Option<Response> =
+        with_body_bytes(&mut response, serde_helpers::deserialize_with_warnings).await?;
 
-    if let Some(response) = response_data {
-        Ok(response)
+    if let Some(response_data) = response_data {
+        Ok(response_data)
     } else {
+        let path = response.url().path().to_owned();
         #[cfg(feature = "tracing")]
         tracing::warn!(method = %method, path = %path, "API resource not found");
         Err(Error::status(
@@ -311,6 +312,32 @@ async fn request<Response: DeserializeOwned>(
             path,
             "Unable to find requested resource",
         ))
+    }
+}
+
+#[cfg(any(
+    feature = "bridge",
+    feature = "clob",
+    feature = "data",
+    feature = "gamma"
+))]
+async fn with_body_bytes<F, R>(response: &mut reqwest::Response, f: F) -> Result<R>
+where
+    F: FnOnce(&[u8]) -> Result<R>,
+{
+    let Some(first) = response.chunk().await? else {
+        return f(&[]);
+    };
+    if let Some(second) = response.chunk().await? {
+        let mut buf = Vec::with_capacity(first.len().saturating_add(second.len()));
+        buf.extend_from_slice(&first);
+        buf.extend_from_slice(&second);
+        while let Some(chunk) = response.chunk().await? {
+            buf.extend_from_slice(&chunk);
+        }
+        f(&buf)
+    } else {
+        f(&first)
     }
 }
 
@@ -437,5 +464,257 @@ mod tests {
         // Unsupported chain should return None
         assert!(derive_proxy_wallet(eoa, 1).is_none());
         assert!(derive_safe_wallet(eoa, 1).is_none());
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "bridge",
+        feature = "clob",
+        feature = "data",
+        feature = "gamma"
+    )
+))]
+mod body_bytes_tests {
+    use std::fmt::Write as _;
+
+    use serde::Deserialize;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::{serde_helpers, with_body_bytes};
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct SamplePayload {
+        known_field: String,
+        #[serde(default)]
+        optional_field: Option<i32>,
+    }
+
+    async fn send_raw_http_response(
+        raw_response: Vec<u8>,
+    ) -> (reqwest::Client, String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind local ephemeral TCP port");
+        let addr = listener
+            .local_addr()
+            .expect("listener should have local address");
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = Vec::with_capacity(512);
+                let mut chunk = [0_u8; 512];
+                while let Ok(n) = socket.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _: std::io::Result<()> = socket.write_all(&raw_response).await;
+                let _: std::io::Result<()> = socket.shutdown().await;
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("should build local HTTP client");
+        (client, format!("http://{addr}/test"), server)
+    }
+
+    fn encode_chunked_body(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for chunk in chunks {
+            let mut header = String::new();
+            let _ = write!(header, "{:x}\r\n", chunk.len());
+            body.extend_from_slice(header.as_bytes());
+            body.extend_from_slice(chunk);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        body
+    }
+
+    #[tokio::test]
+    async fn with_body_bytes_empty_200_returns_eof_error() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (client, url, server) = send_raw_http_response(raw).await;
+
+        let mut response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("local request should succeed");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "expected HTTP 200 OK"
+        );
+
+        let err = with_body_bytes(
+            &mut response,
+            serde_helpers::deserialize_with_warnings::<SamplePayload>,
+        )
+        .await
+        .expect_err("empty 200 OK body should fail with JSON EOF error");
+        assert_eq!(
+            err.kind(),
+            crate::error::Kind::Internal,
+            "empty body error should preserve Kind::Internal"
+        );
+        let json_err = err
+            .downcast_ref::<serde_json::Error>()
+            .expect("source error should be serde_json::Error");
+        assert!(
+            json_err.is_eof(),
+            "empty 200 OK body should report JSON EOF error, got: {json_err}"
+        );
+
+        server.await.expect("server task should finish cleanly");
+    }
+
+    #[tokio::test]
+    async fn with_body_bytes_reassembles_multi_chunk_json_and_null() {
+        let mut chunked_json =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        chunked_json.extend(encode_chunked_body(&[
+            br#"{"known"#,
+            br#"_field":"value","#,
+            br#""optional_field":42}"#,
+        ]));
+
+        // Confirm the chunked wire fixture actually delivers >= 2 chunks via `Response::chunk`.
+        let (client, url, server) = send_raw_http_response(chunked_json.clone()).await;
+        let mut probe_response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("local chunked probe request should succeed");
+        let mut chunk_count = 0_usize;
+        while let Some(_chunk) = probe_response
+            .chunk()
+            .await
+            .expect("chunk read should succeed")
+        {
+            chunk_count += 1;
+        }
+        assert!(
+            chunk_count >= 2,
+            "chunked fixture should yield at least 2 response chunks, got {chunk_count}"
+        );
+        server.await.expect("server task should finish cleanly");
+
+        let (client, url, server) = send_raw_http_response(chunked_json).await;
+
+        let mut response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("local chunked request should succeed");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "expected HTTP 200 OK"
+        );
+
+        let decoded: Option<SamplePayload> = with_body_bytes(
+            &mut response,
+            serde_helpers::deserialize_with_warnings::<SamplePayload>,
+        )
+        .await
+        .expect("multi-chunk JSON object should deserialize");
+        assert_eq!(
+            decoded,
+            Some(SamplePayload {
+                known_field: "value".to_owned(),
+                optional_field: Some(42),
+            }),
+            "multi-chunk JSON object should reassemble intact"
+        );
+        server.await.expect("server task should finish cleanly");
+
+        let mut chunked_null =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        chunked_null.extend(encode_chunked_body(&[b"  nu", b"ll\r\n"]));
+        let (client, url, server) = send_raw_http_response(chunked_null).await;
+
+        let mut response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("local chunked null request should succeed");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "expected HTTP 200 OK"
+        );
+
+        let decoded: Option<SamplePayload> = with_body_bytes(
+            &mut response,
+            serde_helpers::deserialize_with_warnings::<SamplePayload>,
+        )
+        .await
+        .expect("multi-chunk JSON null should succeed with Ok(None)");
+        assert!(
+            decoded.is_none(),
+            "multi-chunk JSON null should return Ok(None)"
+        );
+        server.await.expect("server task should finish cleanly");
+    }
+
+    #[tokio::test]
+    async fn with_body_bytes_handles_single_chunk_and_truncated_chunked_body() {
+        let payload = br#"{"known_field":"single","optional_field":7}"#;
+        let mut single_raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        single_raw.extend_from_slice(payload);
+
+        let (client, url, server) = send_raw_http_response(single_raw).await;
+        let mut response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("local single-chunk request should succeed");
+        let decoded: Option<SamplePayload> = with_body_bytes(
+            &mut response,
+            serde_helpers::deserialize_with_warnings::<SamplePayload>,
+        )
+        .await
+        .expect("single-chunk JSON object should deserialize");
+        assert_eq!(
+            decoded,
+            Some(SamplePayload {
+                known_field: "single".to_owned(),
+                optional_field: Some(7),
+            })
+        );
+        server.await.expect("server task should finish cleanly");
+
+        let mut truncated =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        truncated.extend_from_slice(b"10\r\n{\"known_field\":\"un");
+        let (client, url, server) = send_raw_http_response(truncated).await;
+        let mut response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("local truncated request headers should succeed");
+        let err = with_body_bytes(
+            &mut response,
+            serde_helpers::deserialize_with_warnings::<SamplePayload>,
+        )
+        .await
+        .expect_err("truncated chunked body should fail");
+        let _server_result = server.await;
+        assert!(
+            err.downcast_ref::<reqwest::Error>().is_some(),
+            "truncated HTTP stream error should preserve reqwest::Error, got: {err:?}"
+        );
     }
 }
