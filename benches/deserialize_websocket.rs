@@ -2,8 +2,11 @@
 ///
 /// This module benchmarks ALL WebSocket message types with special focus on the MOST CRITICAL
 /// hot paths for live trading: orderbook updates, trade notifications, and order status updates.
+use std::fmt::Write as _;
+
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use polymarket_client_sdk_v2::clob::ws::types::response::OrderBookLevel;
+use polymarket_client_sdk_v2::clob::ws::interest::MessageInterest;
+use polymarket_client_sdk_v2::clob::ws::types::response::{OrderBookLevel, parse_if_interested};
 use polymarket_client_sdk_v2::clob::ws::{
     BestBidAsk, BookUpdate, LastTradePrice, MakerOrder, MarketResolved, MidpointUpdate, NewMarket,
     OrderMessage, PriceChange, TickSizeChange, TradeMessage, WsMessage,
@@ -24,6 +27,15 @@ fn bench_ws_message(c: &mut Criterion) {
     group.bench_function("WsMessage::Book", |b| {
         b.iter(|| {
             let _: WsMessage = serde_json::from_str(std::hint::black_box(book_msg))
+                .expect("Deserialization should succeed");
+        });
+    });
+
+    let book_20_msg = build_book_message_json(20);
+    group.throughput(Throughput::Bytes(book_20_msg.len() as u64));
+    group.bench_function("WsMessage::Book_20_levels", |b| {
+        b.iter(|| {
+            let _: WsMessage = serde_json::from_str(std::hint::black_box(&book_20_msg))
                 .expect("Deserialization should succeed");
         });
     });
@@ -442,10 +454,100 @@ fn bench_orderbook_level(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_book_message_json(levels: usize) -> String {
+    let mut out = String::with_capacity(256 + levels * 68);
+    out.push_str(
+        r#"{"event_type":"book","asset_id":"106585164761922456203746651621390029417453862034640469075081961934906147433548","market":"0x6a67b9d828d53862160e470329ffea5246f338ecfffdf2cab45211ec578b0347","timestamp":"1750428146322","bids":["#,
+    );
+    for i in 0..levels {
+        if i > 0 {
+            out.push(',');
+        }
+        let price_cents = 55 - (i % 50);
+        let size_cents = 10050 + i * 7500;
+        let _ = write!(
+            out,
+            r#"{{"price":"0.{price_cents:02}","size":"{}.{:02}"}}"#,
+            size_cents / 100,
+            size_cents % 100
+        );
+    }
+    out.push_str(r#"],"asks":["#);
+    for i in 0..levels {
+        if i > 0 {
+            out.push(',');
+        }
+        let price_cents = 56 + (i % 43);
+        let size_cents = 15025 + i * 7500;
+        let _ = write!(
+            out,
+            r#"{{"price":"0.{price_cents:02}","size":"{}.{:02}"}}"#,
+            size_cents / 100,
+            size_cents % 100
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
+fn bench_parse_if_interested(c: &mut Criterion) {
+    let mut group = c.benchmark_group("websocket/parse_if_interested");
+
+    let book_1 = build_book_message_json(1);
+    let book_5 = build_book_message_json(5);
+    let book_20 = build_book_message_json(20);
+    let batch_10x20 = format!("[{}]", [book_20.as_str(); 10].join(","));
+
+    for (name, json) in [
+        ("single_1", book_1.as_str()),
+        ("single_5", book_5.as_str()),
+        ("single_20", book_20.as_str()),
+    ] {
+        group.throughput(Throughput::Bytes(json.len() as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(name), &json, |b, json| {
+            b.iter(|| {
+                let msgs = parse_if_interested(
+                    std::hint::black_box(json.as_bytes()),
+                    &MessageInterest::MARKET,
+                )
+                .expect("parse_if_interested should succeed");
+                std::hint::black_box(msgs);
+            });
+        });
+    }
+
+    group.throughput(Throughput::Bytes(book_20.len() as u64));
+    group.bench_function("skip_uninterested_20", |b| {
+        b.iter(|| {
+            let msgs = parse_if_interested(
+                std::hint::black_box(book_20.as_bytes()),
+                &MessageInterest::USER,
+            )
+            .expect("parse_if_interested should succeed");
+            std::hint::black_box(msgs);
+        });
+    });
+
+    group.throughput(Throughput::Bytes(batch_10x20.len() as u64));
+    group.bench_function("batch_10x20", |b| {
+        b.iter(|| {
+            let msgs = parse_if_interested(
+                std::hint::black_box(batch_10x20.as_bytes()),
+                &MessageInterest::MARKET,
+            )
+            .expect("parse_if_interested should succeed");
+            std::hint::black_box(msgs);
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     websocket_benches,
     bench_ws_message,
     bench_book_update,
+    bench_parse_if_interested,
     bench_user_messages,
     bench_market_data_updates,
     bench_market_events,
