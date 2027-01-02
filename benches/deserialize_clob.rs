@@ -394,9 +394,142 @@ fn bench_additional_types(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_rest_response_decode(c: &mut Criterion) {
+    use serde::de::DeserializeOwned;
+
+    fn trim_json_whitespace(bytes: &[u8]) -> &[u8] {
+        let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        let Some(start) = bytes.iter().position(|b| !is_ws(*b)) else {
+            return &[];
+        };
+        let end = bytes
+            .iter()
+            .rposition(|b| !is_ws(*b))
+            .map_or(start, |idx| idx + 1);
+        bytes.get(start..end).unwrap_or(&[])
+    }
+
+    fn bench_pair<T: DeserializeOwned>(
+        group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+        name: &str,
+        json: &str,
+    ) {
+        let bytes = json.as_bytes();
+        group.throughput(Throughput::Bytes(bytes.len() as u64));
+
+        group.bench_function(BenchmarkId::new(name, "legacy_value_dom"), |b| {
+            b.iter(|| {
+                let value: serde_json::Value = serde_json::from_slice(std::hint::black_box(bytes))
+                    .expect("Value parse should succeed");
+                if !value.is_null() {
+                    let decoded: T =
+                        serde_json::from_value(value).expect("from_value should succeed");
+                    std::hint::black_box(&decoded);
+                }
+            });
+        });
+
+        group.bench_function(BenchmarkId::new(name, "streaming_slice"), |b| {
+            b.iter(|| {
+                let trimmed = trim_json_whitespace(std::hint::black_box(bytes));
+                if trimmed != b"null" {
+                    let value: T =
+                        serde_json::from_slice(trimmed).expect("from_slice should succeed");
+                    std::hint::black_box(&value);
+                }
+            });
+        });
+
+        #[cfg(feature = "tracing")]
+        {
+            group.bench_function(BenchmarkId::new(name, "legacy_tracing_value_clone"), |b| {
+                b.iter(|| {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(std::hint::black_box(bytes))
+                            .expect("Value parse should succeed");
+                    if !value.is_null() {
+                        let cloned = value.clone();
+                        let mut ignored = Vec::new();
+                        let decoded: T = serde_ignored::deserialize::<_, _, T>(cloned, |path| {
+                            ignored.push(path.to_string());
+                        })
+                        .expect("serde_ignored should succeed");
+                        std::hint::black_box(&decoded);
+                        std::hint::black_box(&ignored);
+                    }
+                });
+            });
+
+            // Measures the WARN-enabled (`serde_ignored`) streaming decode path.
+            group.bench_function(BenchmarkId::new(name, "streaming_tracing"), |b| {
+                b.iter(|| {
+                    let trimmed = trim_json_whitespace(std::hint::black_box(bytes));
+                    if trimmed != b"null" {
+                        let mut unknown = Vec::new();
+                        let mut de = serde_json::Deserializer::from_slice(trimmed);
+                        let value: T = serde_ignored::deserialize(&mut de, |path| {
+                            unknown.push(path.to_string());
+                        })
+                        .expect("serde_ignored should succeed");
+                        de.end().expect("trailing bytes check should succeed");
+                        std::hint::black_box(&value);
+                        std::hint::black_box(&unknown);
+                    }
+                });
+            });
+        }
+    }
+
+    let mut group = c.benchmark_group("clob/rest_response_decode");
+
+    let post_order = r#"{
+        "makingAmount": "100.5",
+        "takingAmount": "55.275",
+        "orderID": "0x1234567890abcdef",
+        "status": "LIVE",
+        "success": true,
+        "transactionsHashes": ["0x0000000000000000000000000000000000000000000000000000000000000001"],
+        "tradeIDs": ["trade_123", "trade_456"]
+    }"#;
+
+    let orderbook_10 = r#"{
+        "market": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "asset_id": "123456789",
+        "timestamp": "1234567890123",
+        "hash": "abc123def456",
+        "bids": [
+            {"price": "0.55", "size": "100.0"}, {"price": "0.54", "size": "200.0"},
+            {"price": "0.53", "size": "300.0"}, {"price": "0.52", "size": "400.0"},
+            {"price": "0.51", "size": "500.0"}, {"price": "0.50", "size": "600.0"},
+            {"price": "0.49", "size": "700.0"}, {"price": "0.48", "size": "800.0"},
+            {"price": "0.47", "size": "900.0"}, {"price": "0.46", "size": "1000.0"}
+        ],
+        "asks": [
+            {"price": "0.56", "size": "150.0"}, {"price": "0.57", "size": "175.0"},
+            {"price": "0.58", "size": "200.0"}, {"price": "0.59", "size": "225.0"},
+            {"price": "0.60", "size": "250.0"}, {"price": "0.61", "size": "275.0"},
+            {"price": "0.62", "size": "300.0"}, {"price": "0.63", "size": "325.0"},
+            {"price": "0.64", "size": "350.0"}, {"price": "0.65", "size": "375.0"}
+        ],
+        "min_order_size": "10.0",
+        "neg_risk": false,
+        "tick_size": "0.01"
+    }"#;
+
+    bench_pair::<PostOrderResponse>(&mut group, "PostOrderResponse", post_order);
+    bench_pair::<OrderBookSummaryResponse>(
+        &mut group,
+        "OrderBookSummaryResponse_10lvl",
+        orderbook_10,
+    );
+
+    group.finish();
+}
+
 criterion_group!(
     clob_benches,
     bench_orderbook,
+    bench_rest_response_decode,
     bench_orders,
     bench_market_data,
     bench_pricing,
